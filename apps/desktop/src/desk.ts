@@ -1,6 +1,6 @@
 export type RecentRoom = { room: string; people: number; at: number };
 
-export type Friend = { name: string; room: string; at: number; added?: boolean };
+export type Friend = { name: string; room: string; at: number; added?: boolean; display?: string };
 
 export type Mail = { id: string; author: string; text: string; at: number };
 
@@ -42,6 +42,7 @@ function readFriend(value: Partial<Friend> | null): Friend[] {
     at: typeof value.at === "number" ? value.at : 0
   };
   if (value.added === true) friend.added = true;
+  if (typeof value.display === "string") friend.display = value.display;
   return [friend];
 }
 

@@ -60,8 +60,9 @@ const RESOLUTIONS = [
 
 const BITRATES = [8000, 12000, 20000, 40000, 80000, 100000];
 
-type Ask = { name: string; direction: "in" | "out" };
-type Circle = { friends: string[]; incoming: string[]; outgoing: string[] };
+type Ask = { name: string; direction: "in" | "out"; display?: string };
+type PersonCard = { username: string; display?: string; photo?: string };
+type Circle = { friends: PersonCard[]; incoming: PersonCard[]; outgoing: PersonCard[] };
 type ChatNote = { id: string; author: string; to: string; text: string; at: number };
 type ChatRow = { name: string; text: string; at: number; unread: number; from: string };
 type ChatSync = { messages: ChatNote[]; inbox: ChatRow[]; full: boolean; typing?: string[] };
@@ -172,8 +173,11 @@ export function App() {
   const [authPass, setAuthPass] = useState("");
   const [displayName, setDisplayName] = useState(() => localStorage.getItem("mycord.display") || "");
   const [portrait, setPortrait] = useState("");
+  const [faces, setFaces] = useState<Record<string, string>>({});
   const [settingsPane, setSettingsPane] = useState<"account" | "appearance">("account");
   const [pictureOpen, setPictureOpen] = useState(false);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsNote, setSettingsNote] = useState("");
   const [accountDraft, setAccountDraft] = useState({ display: "", username: "", password: "" });
   const pictureInput = useRef<HTMLInputElement>(null);
   const [dobDay, setDobDay] = useState("");
@@ -189,7 +193,7 @@ export function App() {
       : []
   ));
   const [friendQuery, setFriendQuery] = useState("");
-  const [foundPeople, setFoundPeople] = useState<{ username: string; display?: string }[]>([]);
+  const [foundPeople, setFoundPeople] = useState<PersonCard[]>([]);
   const [friendNote, setFriendNote] = useState("");
   const [chatNote, setChatNote] = useState("");
   const [inbox, setInbox] = useState<ChatRow[]>([]);
@@ -205,6 +209,7 @@ export function App() {
   const transcriptRef = useRef<HTMLDivElement>(null);
   const stickTranscript = useRef(true);
   const dialPeer = useRef<string | null>(null);
+  const draftRef = useRef("");
   const phaseRef = useRef(phase);
   const closeChatRef = useRef<() => void>(() => {});
   phaseRef.current = phase;
@@ -798,10 +803,17 @@ export function App() {
       });
   }
 
-  function rememberAccount(account: { username: string; session: string }) {
+  function rememberAccount(account: { username: string; session: string; display?: string; photo?: string }, keepLocal = false) {
     localStorage.setItem("mycord.session", account.session);
     localStorage.setItem("mycord.user", account.username);
     enterApp(account.username);
+    if (typeof account.display === "string") {
+      const next = account.display || (keepLocal ? localStorage.getItem("mycord.display") || "" : "");
+      setDisplayName(next);
+      if (next) localStorage.setItem("mycord.display", next);
+      else localStorage.removeItem("mycord.display");
+    }
+    if (typeof account.photo === "string") setPortrait(account.photo);
     setAuthPass("");
   }
 
@@ -825,10 +837,10 @@ export function App() {
       return;
     }
     let cancel = false;
-    void invoke<{ username: string; session: string }>("account", { body: { action: "session", session: saved } })
+    void invoke<{ username: string; session: string; display?: string; photo?: string }>("account", { body: { action: "session", session: saved } })
       .then((account) => {
         if (cancel) return;
-        rememberAccount(account);
+        rememberAccount(account, true);
       })
       .catch((err: unknown) => {
         if (cancel) return;
@@ -924,7 +936,7 @@ export function App() {
       if (!saved || saved === "1") return;
       const mine = (localStorage.getItem("mycord.user") || name).trim();
       void invoke<ChatSync>("chat", {
-        body: { session: saved, action: "sync", username: watch ?? "", text: "", id: "", after, read: Boolean(watch), wait: hold }
+        body: { session: saved, action: "sync", username: watch ?? "", text: "", id: "", after, read: Boolean(watch), wait: hold, typing: Boolean(watch) && draftRef.current.trim().length > 0 }
       })
         .then((sync) => {
           if (cancel) return;
@@ -933,7 +945,7 @@ export function App() {
           const previous = after;
           after = sync.messages.reduce((latest, mail) => Math.max(latest, mail.at), after);
           if (hold && after === previous) {
-            window.setTimeout(() => run(true), 1000);
+            window.setTimeout(() => run(true), 300);
             return;
           }
           run(true);
@@ -945,6 +957,36 @@ export function App() {
     run(false);
     return () => {
       cancel = true;
+    };
+  }, [session, active]);
+
+  useEffect(() => {
+    if (!session || !active) return;
+    if (import.meta.env.DEV && new URLSearchParams(window.location.search).has("preview")) return;
+    let cancel = false;
+    const ping = (on: boolean) => {
+      const saved = localStorage.getItem("mycord.session");
+      if (!saved || saved === "1") return;
+      void invoke<ChatSync>("chat", {
+        body: { session: saved, action: "type", username: active, text: "", id: "", after: 0, read: false, wait: false, typing: on }
+      })
+        .then((sync) => {
+          if (!cancel && Array.isArray(sync.typing)) setTyping(sync.typing);
+        })
+        .catch(() => { });
+    };
+    let typingOn = draftRef.current.trim().length > 0;
+    if (typingOn) ping(true);
+    const timer = window.setInterval(() => {
+      const on = draftRef.current.trim().length > 0;
+      if (!on && !typingOn) return;
+      typingOn = on;
+      ping(on);
+    }, 1000);
+    return () => {
+      cancel = true;
+      window.clearInterval(timer);
+      ping(false);
     };
   }, [session, active]);
 
@@ -969,10 +1011,12 @@ export function App() {
     let cancel = false;
     setLooking(true);
     const timer = window.setTimeout(() => {
-      void invoke<string[]>("people", { body: { session: saved, query: typed } })
+      void invoke<PersonCard[]>("people", { body: { session: saved, query: typed } })
         .then((names) => {
           if (cancel) return;
-          setFoundPeople(Array.isArray(names) ? names.map((username) => ({ username })) : []);
+          setFoundPeople(Array.isArray(names) ? names.flatMap((item) => (
+            item && item.username ? [{ username: item.username, display: item.display || "", photo: item.photo || "" }] : []
+          )) : []);
           setFriendNote("");
           setLooking(false);
         })
@@ -993,6 +1037,10 @@ export function App() {
     const saved = localStorage.getItem("mycord.session");
     localStorage.removeItem("mycord.session");
     localStorage.removeItem("mycord.user");
+    localStorage.removeItem("mycord.display");
+    setDisplayName("");
+    setPortrait("");
+    setFaces({});
     setAuthPass("");
     setAuthNote("");
     setPrefsOpen(false);
@@ -1004,23 +1052,36 @@ export function App() {
 
   function applyCircle(circle: Circle) {
     const mine = (localStorage.getItem("mycord.user") || name).trim();
+    const friends = (circle.friends ?? []).map(readCard).filter((card) => card.username);
+    const incoming = (circle.incoming ?? []).map(readCard).filter((card) => card.username);
+    const outgoing = (circle.outgoing ?? []).map(readCard).filter((card) => card.username);
+    const nextFaces: Record<string, string> = {};
+    for (const card of [...friends, ...incoming, ...outgoing]) {
+      if (card.photo) nextFaces[card.username.toLowerCase()] = card.photo;
+    }
+    setFaces(nextFaces);
     setAsks([
-      ...circle.incoming.map((person) => ({ name: person, direction: "in" as const })),
-      ...circle.outgoing.map((person) => ({ name: person, direction: "out" as const }))
+      ...incoming.map((card) => ({ name: card.username, direction: "in" as const, display: card.display || "" })),
+      ...outgoing.map((card) => ({ name: card.username, direction: "out" as const, display: card.display || "" }))
     ]);
     commit((current) => {
-      const wanted = new Map(circle.friends.map((person) => [person.toLowerCase(), person]));
+      const wanted = new Map(friends.map((card) => [card.username.toLowerCase(), card]));
       const kept = current.friends.filter((friend) => wanted.has(friend.name.toLowerCase()));
       const have = new Set(kept.map((friend) => friend.name.toLowerCase()));
-      const fresh = [...wanted.entries()].filter(([key]) => !have.has(key)).map(([, person]) => ({
-        name: person,
-        room: pairRoom(mine, person),
+      const fresh = [...wanted.entries()].filter(([key]) => !have.has(key)).map(([, card]) => ({
+        name: card.username,
+        display: card.display || "",
+        room: pairRoom(mine, card.username),
         at: Date.now(),
         added: true
       }));
       return {
         ...current,
-        friends: [...fresh, ...kept.map((friend) => ({ ...friend, added: true, room: friend.room || pairRoom(mine, friend.name) }))].slice(0, 40)
+        friends: [...fresh, ...kept.map((friend) => {
+          const card = wanted.get(friend.name.toLowerCase());
+          const person = card?.username || friend.name;
+          return { ...friend, name: person, display: card?.display || "", added: true, room: friend.room || pairRoom(mine, person) };
+        })].slice(0, 40)
       };
     });
   }
@@ -1094,6 +1155,7 @@ export function App() {
     setDevicePane(null);
   }
   closeChatRef.current = closeChat;
+  draftRef.current = draft;
 
   function focusThread(who: string) {
     setActive(who);
@@ -1159,6 +1221,7 @@ export function App() {
         : [{ name: who, room: roomName, notes: [mail] }, ...current.threads];
       return { ...current, threads };
     });
+    draftRef.current = "";
     setDraft("");
     setChatNote("");
     if (import.meta.env.DEV && new URLSearchParams(window.location.search).has("preview")) return;
@@ -1170,7 +1233,10 @@ export function App() {
     void invoke<ChatSync>("chat", {
       body: { session: saved, action: "send", username: who, text, id, after: 0, read: true, wait: false }
     })
-      .then((sync) => applyChat(sync, who, mine))
+      .then((sync) => {
+        applyChat(sync, who, mine);
+        if (Array.isArray(sync.typing)) setTyping(sync.typing);
+      })
       .catch((err: unknown) => {
         commit((current) => ({
           ...current,
@@ -1275,11 +1341,9 @@ export function App() {
                 <input ref={pictureInput} type="file" accept="image/*" hidden onChange={(event) => {
                   const file = event.target.files?.[0];
                   event.target.value = "";
-                  if (!file) return;
-                  const reader = new FileReader();
-                  reader.onload = () => { if (typeof reader.result === "string") setPortrait(reader.result); };
-                  reader.readAsDataURL(file);
                   setPictureOpen(false);
+                  if (!file) return;
+                  fitPortrait(file, setPortrait);
                 }} />
               </div>
               <input aria-label="Display name" placeholder="Display name" value={accountDraft.display} spellCheck={false} onChange={(event) => setAccountDraft((current) => ({ ...current, display: event.target.value }))} />
@@ -1301,13 +1365,26 @@ export function App() {
               </div>
             </>
           )}
-          <button className="settings-save" type="button" onClick={() => {
-            const next = accountDraft.display.trim();
-            setDisplayName(next);
-            if (next) localStorage.setItem("mycord.display", next);
-            else localStorage.removeItem("mycord.display");
+          {settingsNote ? <p className="settings-note">{settingsNote}</p> : null}
+          <button className="settings-save" type="button" disabled={settingsBusy} onClick={() => {
+            const saved = localStorage.getItem("mycord.session");
+            if (!saved || saved === "1") return;
+            setSettingsBusy(true);
+            setSettingsNote("");
+            const display = accountDraft.display.trim().replace(/\s+/g, " ");
+            const username = accountDraft.username.replace(/^@/, "").trim();
+            void invoke<{ username: string; session: string; display?: string; photo?: string }>("account", {
+              body: { action: "profile", session: saved, display, username, password: accountDraft.password, photo: portrait, photoIncluded: true }
+            })
+              .then((account) => {
+                rememberAccount(account);
+                setAccountDraft({ display: account.display || "", username: account.username, password: "" });
+                setSettingsNote("Saved.");
+              })
+              .catch((err: unknown) => setSettingsNote(accountError(err)))
+              .finally(() => setSettingsBusy(false));
           }}>
-            <SaveIcon size={16} /> Save Changes
+            <SaveIcon size={16} /> {settingsBusy ? "Saving" : "Save Changes"}
           </button>
         </section>
       </div>
@@ -1658,7 +1735,7 @@ export function App() {
               setAuthNote("");
               const body = authMode === "login"
                 ? { action: "login", login: authEmail.trim(), password: authPass }
-                : { action: "register", email: authEmail.trim(), username: authUser.trim(), password: authPass, day: dobDay, month: dobMonth, year: dobYear };
+                : { action: "register", email: authEmail.trim(), username: authUser.trim(), password: authPass, day: dobDay, month: dobMonth, year: dobYear, display: authDisplay.trim() };
               void invoke<{ username: string; session: string }>("account", { body })
                 .then((account) => {
                   if (authMode === "register") {
@@ -1755,7 +1832,8 @@ export function App() {
 
   const needle = query.trim().toLowerCase().replace(/^@/, "");
   const added = desk.friends.filter((friend) => friend.added);
-  const friendRows = added.filter((friend) => !needle || friend.name.toLowerCase().includes(needle) || handleOf(friend.name).includes(needle));
+  const matchesPerson = (personName: string, shown?: string) => !needle || personName.toLowerCase().includes(needle) || (shown || "").toLowerCase().includes(needle) || handleOf(personName).includes(needle);
+  const friendRows = added.filter((friend) => matchesPerson(friend.name, friend.display));
   const direct = added
     .map((friend) => {
       const saved = desk.threads.find((item) => item.name.toLowerCase() === friend.name.toLowerCase());
@@ -1765,6 +1843,7 @@ export function App() {
       const text = last?.text || row?.text || "";
       return {
         name: friend.name,
+        display: friend.display || "",
         room: friend.room || saved?.room || "",
         text,
         at: Math.max(last?.at ?? 0, row?.at ?? 0),
@@ -1772,7 +1851,7 @@ export function App() {
         mine: author.toLowerCase() === name.trim().toLowerCase()
       };
     })
-    .filter((item) => (item.text || item.unread > 0 || item.name === active) && (!needle || item.name.toLowerCase().includes(needle) || handleOf(item.name).includes(needle)))
+    .filter((item) => (item.text || item.unread > 0 || item.name === active) && matchesPerson(item.name, item.display))
     .sort((a, b) => b.at - a.at);
   const selected = added.find((friend) => friend.name === active) ?? null;
   const thread = selected ? desk.threads.find((item) => item.name.toLowerCase() === selected.name.toLowerCase()) : null;
@@ -1807,9 +1886,9 @@ export function App() {
                           const preview = item.text ? (item.mine ? `You: ${item.text}` : item.text) : "Start a conversation";
                           return (
                             <button className={`thread-row${item.name === selected?.name ? " active" : ""}`} type="button" key={item.name} onClick={() => focusThread(item.name)}>
-                              <Avatar name={item.name} />
+                              <Avatar name={item.display || item.name} image={faces[item.name.toLowerCase()] || ""} />
                               <span className="thread-copy">
-                                <strong>{item.name}</strong>
+                                <strong>{item.display || item.name}</strong>
                                 <span>{preview}</span>
                               </span>
                               {badge ? <span className="badge">{badge}</span> : null}
@@ -1821,13 +1900,13 @@ export function App() {
                         {needle && friendRows.length === 0 && (friendOpen || (suggestions.length === 0 && !looking)) ? <p className="empty">{!friendOpen && friendNote ? friendNote : "No matches."}</p> : null}
                         {friendRows.map((friend) => (
                           <button className="thread-row" type="button" key={friend.name} onClick={() => openFriend(friend)}>
-                            <Avatar name={friend.name} />
-                            <span className="thread-copy"><strong>{friend.name}</strong></span>
+                            <Avatar name={friend.display || friend.name} image={faces[friend.name.toLowerCase()] || ""} />
+                            <span className="thread-copy"><NameLine display={friend.display} username={friend.name} /></span>
                           </button>
                         ))}
                         {friendOpen ? null : suggestions.map((hit) => (
                           <button className="thread-row" type="button" key={hit.username} onClick={() => sendFriendRequest(hit.username)}>
-                            <Avatar name={hit.display || hit.username} />
+                            <Avatar name={hit.display || hit.username} image={hit.photo} />
                             <span className="thread-copy"><NameLine display={hit.display} username={hit.username} /></span>
                             <PersonAddIcon size={18} />
                           </button>
@@ -1842,9 +1921,9 @@ export function App() {
                       {selected ? (
                         <>
                           <header className="thread-top">
-                            <Avatar name={selected.name} online={online.has(selected.name)} />
+                            <Avatar name={selected.display || selected.name} image={faces[selected.name.toLowerCase()] || ""} online={online.has(selected.name)} />
                             <span className="person-line">
-                              <strong>{selected.name}</strong>
+                              <NameLine display={selected.display} username={selected.name} />
                             </span>
                             <span className="thread-tools">
                               <button className={lines.some((item) => item.name.toLowerCase() === selected.name.toLowerCase()) ? "live" : ""} type="button" aria-label={lines.some((item) => item.name.toLowerCase() === selected.name.toLowerCase()) ? `Join ${selected.name}` : `Call ${selected.name}`} onClick={() => {
@@ -1857,19 +1936,21 @@ export function App() {
                             const node = event.currentTarget;
                             stickTranscript.current = node.scrollHeight - node.scrollTop - node.clientHeight < 160;
                           }}>
-                            {(thread?.notes.length ?? 0) === 0 ? <p className="thread-start">This is the start of your conversation with {selected.name}.</p> : noteDays(thread?.notes ?? []).map((group) => (
+                            {(thread?.notes.length ?? 0) === 0 ? <p className="thread-start">This is the start of your conversation with {selected.display || selected.name}.</p> : noteDays(thread?.notes ?? []).map((group) => (
                               <div key={group.day}>
                                 <div className="day"><span /><em>{group.day}</em><span /></div>
                                 {group.notes.map((mail) => {
                                   const mine = mail.author.trim().toLowerCase() === name.trim().toLowerCase();
+                                  const face = mine ? portrait : (faces[selected.name.toLowerCase()] || "");
+                                  const label = mine ? (displayName || name) : (selected.display || mail.author);
                                   return (
                                     <article className={`bubble${mine ? " mine" : ""}`} key={mail.id}>
-                                      {mine ? null : <Avatar name={mail.author} small />}
+                                      {mine ? null : <Avatar name={label} image={face} small />}
                                       <div>
                                         <p>{mail.text}</p>
                                         <time>{clock(mail.at)}</time>
                                       </div>
-                                      {mine ? <Avatar name={mail.author} small /> : null}
+                                      {mine ? <Avatar name={label} image={face} small /> : null}
                                     </article>
                                   );
                                 })}
@@ -1877,7 +1958,7 @@ export function App() {
                             ))}
                             {typing.some((person) => person.toLowerCase() === selected.name.toLowerCase()) ? (
                               <article className="bubble typing" aria-label={`${selected.name} is typing`}>
-                                <Avatar name={selected.name} small />
+                                <Avatar name={selected.display || selected.name} image={faces[selected.name.toLowerCase()] || ""} small />
                                 <div className="typing-dots"><i /><i /><i /></div>
                               </article>
                             ) : null}
@@ -1885,7 +1966,7 @@ export function App() {
                           <div className="composer">
                             {chatNote ? <p className="hint">{chatNote}</p> : null}
                             <form onSubmit={(event) => { event.preventDefault(); sendNote(selected.name, selected.room); }}>
-                              <input id="composer-field" aria-label={`Message ${selected.name}`} placeholder={`Message to ${selected.name}`} value={draft} spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setDraft(event.target.value)} />
+                              <input id="composer-field" aria-label={`Message ${selected.display || selected.name}`} placeholder={`Message to ${selected.display || selected.name}`} value={draft} spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setDraft(event.target.value)} />
                               <button className="emoji" type="button" aria-label="Add an emoji" onMouseDown={(event) => event.preventDefault()} onClick={openEmojiPanel}><SmileIcon size={18} /></button>
                               <button className="send" type="submit" aria-label="Send message"><SendIcon size={18} /></button>
                             </form>
@@ -1906,10 +1987,9 @@ export function App() {
                                   <p className="pending-label">Received</p>
                                   {received.map((ask) => (
                                     <div className="pending-row" key={`in-${ask.name}`}>
-                                      <Avatar name={ask.name} />
+                                      <Avatar name={ask.display || ask.name} image={faces[ask.name.toLowerCase()] || ""} />
                                       <span>
-                                        <strong>{ask.name}</strong>
-                                        <small>{handleOf(ask.name)}</small>
+                                        <NameLine display={ask.display} username={ask.name} />
                                       </span>
                                       <button type="button" aria-label={`Accept ${ask.name}`} onClick={() => acceptAsk(ask.name)}><CheckIcon size={16} /></button>
                                       <button type="button" aria-label={`Reject ${ask.name}`} onClick={() => dismissAsk(ask.name, "in")}><CloseIcon size={16} /></button>
@@ -1919,10 +1999,9 @@ export function App() {
                                   <p className="pending-label">Sent</p>
                                   {sent.map((ask) => (
                                     <div className="pending-row" key={`out-${ask.name}`}>
-                                      <Avatar name={ask.name} />
+                                      <Avatar name={ask.display || ask.name} image={faces[ask.name.toLowerCase()] || ""} />
                                       <span>
-                                        <strong>{ask.name}</strong>
-                                        <small>{handleOf(ask.name)}</small>
+                                        <NameLine display={ask.display} username={ask.name} />
                                       </span>
                                       <button type="button" aria-label={`Cancel request to ${ask.name}`} onClick={() => dismissAsk(ask.name, "out")}><CloseIcon size={16} /></button>
                                     </div>
@@ -1942,7 +2021,7 @@ export function App() {
                               </label>
                               {suggestions.map((hit) => (
                                 <div className="friend-hit" key={hit.username}>
-                                  <Avatar name={hit.display || hit.username} />
+                                  <Avatar name={hit.display || hit.username} image={hit.photo} />
                                   <NameLine display={hit.display} username={hit.username} />
                                   <button type="button" aria-label={`Add ${hit.username}`} onClick={() => sendFriendRequest(hit.username)}><PersonAddIcon size={18} /></button>
                                 </div>
@@ -2010,6 +2089,35 @@ function Rail({ prefsOpen, onHome, onPrefs }: { prefsOpen: boolean; onHome: () =
 
       function handleOf(name: string) {
   return `@${name.toLowerCase().replace(/[^a-z0-9]+/g, "")}`;
+}
+
+function readCard(person: PersonCard | string): PersonCard {
+  if (typeof person === "string") return { username: person };
+  if (!person || typeof person.username !== "string") return { username: "" };
+  return person;
+}
+
+function fitPortrait(file: File, onReady: (photo: string) => void) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (typeof reader.result !== "string") return;
+    const image = new Image();
+    image.onload = () => {
+      const size = 128;
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext("2d");
+      if (!ctx || !image.width || !image.height) return;
+      const scale = Math.max(size / image.width, size / image.height);
+      const width = image.width * scale;
+      const height = image.height * scale;
+      ctx.drawImage(image, (size - width) / 2, (size - height) / 2, width, height);
+      onReady(canvas.toDataURL("image/jpeg", 0.72));
+    };
+    image.src = reader.result;
+  };
+  reader.readAsDataURL(file);
 }
 
 function NameLine({ display, username }: { display?: string; username: string }) {

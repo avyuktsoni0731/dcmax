@@ -318,6 +318,12 @@ struct AccountBody {
     year: String,
     #[serde(default)]
     session: String,
+    #[serde(default)]
+    display: String,
+    #[serde(default)]
+    photo: String,
+    #[serde(default, rename = "photoIncluded")]
+    photo_included: bool,
 }
 
 #[tauri::command]
@@ -333,6 +339,9 @@ async fn account(body: AccountBody) -> Result<native_sender::AccountSession, Str
             "month": body.month,
             "year": body.year,
             "session": body.session,
+            "display": body.display,
+            "photo": body.photo,
+            "photoIncluded": body.photo_included,
         });
         native_sender::account_blocking(&payload).map_err(|err| err.to_string())
     })
@@ -347,7 +356,7 @@ struct PeopleBody {
 }
 
 #[tauri::command]
-async fn people(body: PeopleBody) -> Result<Vec<String>, String> {
+async fn people(body: PeopleBody) -> Result<Vec<native_sender::PersonCard>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         native_sender::people_blocking(&body.session, &body.query).map_err(|err| err.to_string())
     })
@@ -389,6 +398,8 @@ struct ChatBody {
     read: bool,
     #[serde(default)]
     wait: bool,
+    #[serde(default)]
+    typing: bool,
 }
 
 #[tauri::command]
@@ -403,6 +414,7 @@ async fn chat(body: ChatBody) -> Result<native_sender::ChatSync, String> {
             body.after,
             body.read,
             body.wait,
+            body.typing,
         )
         .map_err(|err| err.to_string())
     })

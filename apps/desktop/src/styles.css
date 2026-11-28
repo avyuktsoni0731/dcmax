@@ -1285,7 +1285,11 @@ input[type="range"] {
 .app.mock .thread-tools button.live:hover { color: #3dce6e; background: rgba(61, 206, 110, 0.16); }
 .app.mock .nav-btn:disabled { opacity: 1; }
 .app.mock .transcript { padding: 22px var(--inset) 8px; gap: 14px; }
-.app.mock .bubble { align-items: flex-end; gap: 8px; max-width: min(300px, 68%); }
+.app.mock .bubble { align-items: flex-end; gap: 8px; max-width: min(300px, 68%); animation: bubble-in 180ms ease-out; }
+@keyframes bubble-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
 .app.mock .bubble > div {
   display: flex;
   align-items: flex-end;
@@ -1328,6 +1332,7 @@ input[type="range"] {
 }
 @media (prefers-reduced-motion: reduce) {
   .typing-dots i { animation: none; opacity: 0.85; }
+  .app.mock .bubble { animation: none; }
 }
 .day { color: #ffffff; font-family: "Plus Jakarta Sans", sans-serif; font-size: 13px; }
 .day span { background: rgba(255, 255, 255, 0.35); }
@@ -1963,6 +1968,12 @@ label.slider-card strong { font-weight: 400; text-align: right; font-size: 12px;
 .theme-switch button.on {
   background: rgba(255, 255, 255, 0.1);
   border-color: rgba(255, 255, 255, 0.2);
+}
+.settings-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.3;
+  color: rgba(255, 255, 255, 0.7);
 }
 .settings-save {
   margin-top: auto;

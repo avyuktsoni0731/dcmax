@@ -3,6 +3,7 @@
 
 import { MongoClient } from "mongodb";
 import {
+  checkDisplay,
   checkLogin,
   checkRegister,
   databaseName,
@@ -43,6 +44,9 @@ export default {
     if (request.method === "POST" && url.pathname === "/here") {
       return cors(await here(request, env));
     }
+    if (request.method === "POST" && url.pathname === "/profile") {
+      return cors(await profile(request, env));
+    }
     if (request.method === "POST" && url.pathname === "/people") {
       return cors(await people(request, env));
     }
@@ -70,14 +74,16 @@ async function register(request, env) {
   const salt = newSalt();
   const passwordHash = await hashPassword(account.password, salt);
   try {
-    await database.users.insertOne({
+    const created = {
       email: account.email,
       username: account.username,
       passwordSalt: hex(salt),
       passwordHash,
       dob: account.dob,
       createdAt: new Date(),
-    });
+    };
+    if (account.display) created.display = account.display;
+    await database.users.insertOne(created);
   } catch (err) {
     if (err && err.code === 11000) {
       const keys = Object.keys((err && err.keyPattern) || {});
@@ -128,11 +134,11 @@ async function session(request, env) {
   const user = await userForRequest(request, database, body);
   if (!user) return Response.json({ error: "Sign in again." }, { status: 401 });
   await markSeen(database, user.username);
-  return Response.json({
-    username: user.username,
-    email: user.email,
-    session: bearer(request) || String(body.value.session ?? ""),
-  });
+  const view = await database.users.findOne(
+    { username: user.username },
+    { collation: NAME, projection: { username: 1, email: 1, display: 1, photo: 1 } },
+  );
+  return Response.json(publicAccount(view || user, bearer(request) || String(body.value.session ?? "")));
   } finally {
     await release(database);
   }
@@ -153,6 +159,122 @@ async function here(request, env) {
   }
 }
 
+async function profile(request, env) {
+  const database = await accounts(env);
+  if (database.error) return database.error;
+  try {
+    const body = await readJson(request);
+    if (body.error) return body.error;
+    const user = await userForRequest(request, database, body);
+    if (!user) return Response.json({ error: "Sign in again." }, { status: 401 });
+    const display = checkDisplay(body.value.display);
+    if (display && typeof display !== "string") return Response.json({ error: display.error }, { status: 400 });
+    const nextName = String(body.value.username ?? "").trim().replace(/^@/, "");
+    if (!/^[A-Za-z0-9_-]{2,32}$/.test(nextName)) {
+      return Response.json({ error: "Username needs 2 to 32 letters, numbers, or underscores." }, { status: 400 });
+    }
+    const password = String(body.value.password ?? "");
+    if (password && (password.length < 8 || password.length > 200)) {
+      return Response.json({ error: "Password needs at least 8 characters." }, { status: 400 });
+    }
+    const photo = body.value.photo;
+    const photoIncluded = body.value.photoIncluded === true;
+    if (photoIncluded && typeof photo === "string" && photo && (!photo.startsWith("data:image/") || photo.length > 180000)) {
+      return Response.json({ error: "Use a smaller profile picture." }, { status: 400 });
+    }
+    let me = user.username;
+    if (nextName.toLowerCase() !== me.toLowerCase() || nextName !== me) {
+      const taken = await database.users.findOne(
+        { username: nextName },
+        { collation: NAME, projection: { username: 1 } },
+      );
+      if (taken && taken.username.toLowerCase() !== me.toLowerCase()) {
+        return Response.json({ error: "That username is taken." }, { status: 409 });
+      }
+      try {
+        await renameUser(database, me, nextName);
+      } catch (err) {
+        if (err && err.code === 11000) return Response.json({ error: "That username is taken." }, { status: 409 });
+        return Response.json({ error: "The username could not be changed." }, { status: 500 });
+      }
+      me = nextName;
+    }
+    const set = {};
+    const unset = {};
+    if (display) set.display = display;
+    else unset.display = "";
+    if (password) {
+      const salt = newSalt();
+      set.passwordSalt = hex(salt);
+      set.passwordHash = await hashPassword(password, salt);
+    }
+    if (photoIncluded && typeof photo === "string") {
+      if (photo) set.photo = photo;
+      else unset.photo = "";
+    }
+    const update = {};
+    if (Object.keys(set).length) update.$set = set;
+    if (Object.keys(unset).length) update.$unset = unset;
+    if (Object.keys(update).length) {
+      await database.users.updateOne({ username: me }, update, { collation: NAME });
+    }
+    await markSeen(database, me);
+    const view = await database.users.findOne(
+      { username: me },
+      { collation: NAME, projection: { username: 1, email: 1, display: 1, photo: 1 } },
+    );
+    return Response.json(publicAccount(view || { username: me, email: user.email }, bearer(request) || String(body.value.session ?? "")));
+  } finally {
+    await release(database);
+  }
+}
+
+async function renameUser(database, from, to) {
+  if (from === to) return;
+  await database.users.updateOne({ username: from }, { $set: { username: to } }, { collation: NAME });
+  const exact = { collation: NAME };
+  await database.sessions.updateMany({ username: from }, { $set: { username: to } }, exact);
+  await database.friendships.updateMany({ user: from }, { $set: { user: to } }, exact);
+  await database.friendships.updateMany({ friend: from }, { $set: { friend: to } }, exact);
+  await database.requests.updateMany({ from }, { $set: { from: to } }, exact);
+  await database.requests.updateMany({ to }, { $set: { to: to } }, exact);
+  await database.messages.updateMany({ from }, { $set: { from: to } }, exact);
+  await database.messages.updateMany({ to }, { $set: { to: to } }, exact);
+  await database.reads.updateMany({ user: from }, { $set: { user: to } }, exact);
+  await database.reads.updateMany({ peer: from }, { $set: { peer: to } }, exact);
+  await database.typing.updateMany({ user: from }, { $set: { user: to } }, exact);
+  await database.calls.updateMany(
+    { members: from },
+    { $set: { "members.$[slot]": to } },
+    { arrayFilters: [{ slot: from }] },
+  );
+  await database.calls.updateMany(
+    { between: from },
+    { $set: { "between.$[slot]": to } },
+    { arrayFilters: [{ slot: from }] },
+  );
+  const notes = await database.messages.find({ $or: [{ from: to }, { to: to }] }, { projection: { from: 1, to: 1, pair: 1 } }).toArray();
+  for (const note of notes) {
+    const pair = pairKey(note.from, note.to);
+    if (note.pair !== pair) await database.messages.updateOne({ _id: note._id }, { $set: { pair } });
+  }
+  const calls = await database.calls.find({ $or: [{ members: to }, { between: to }] }).toArray();
+  for (const row of calls) {
+    const names = (Array.isArray(row.between) ? row.between : []).filter(Boolean);
+    if (names.length < 2) continue;
+    const pair = pairKey(names[0], names[1]);
+    const room = roomFor(names[0], names[1]);
+    const between = [...names].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    if (row.pair !== pair || row.room !== room) {
+      try {
+        await database.calls.updateOne({ _id: row._id }, { $set: { pair, room, between } });
+      } catch (err) {
+        if (!err || err.code !== 11000) throw err;
+      }
+    }
+  }
+}
+
 async function people(request, env) {
   const database = await accounts(env);
   if (database.error) return database.error;
@@ -168,14 +290,24 @@ async function people(request, env) {
   const since = new Date(Date.now() - 3 * 60_000);
   const found = await database.users
     .find(
-      { username: { $regex: pattern, $options: "i" }, lastSeen: { $gt: since } },
-      { projection: { username: 1, _id: 0 }, limit: 8 },
+      {
+        $or: [
+          { username: { $regex: pattern, $options: "i" } },
+          { display: { $regex: pattern, $options: "i" } },
+        ],
+        lastSeen: { $gt: since },
+      },
+      { projection: { username: 1, display: 1, photo: 1, _id: 0 }, limit: 8 },
     )
     .toArray();
-  const names = found
-    .map((item) => item.username)
-    .filter((name) => name && name.toLowerCase() !== user.username.toLowerCase());
-  return Response.json({ people: names });
+  const people = found
+    .filter((item) => item.username && item.username.toLowerCase() !== user.username.toLowerCase())
+    .map((item) => ({
+      username: item.username,
+      display: typeof item.display === "string" ? item.display : "",
+      photo: typeof item.photo === "string" ? item.photo : "",
+    }));
+  return Response.json({ people });
   } finally {
     await release(database);
   }
@@ -243,6 +375,31 @@ async function circle(request, env) {
 
 function pairKey(a, b) {
   return [a.toLowerCase(), b.toLowerCase()].sort().join("|");
+}
+
+async function markTyping(database, me, other, on) {
+  const pair = pairKey(me, other.username);
+  if (!on) {
+    await database.typing.deleteOne({ pair, user: me });
+    return;
+  }
+  try {
+    await database.typing.updateOne({ pair, user: me }, { $set: { at: new Date() } }, { upsert: true });
+  } catch (err) {
+    if (!err || err.code !== 11000) throw err;
+    await database.typing.updateOne({ pair, user: me }, { $set: { at: new Date() } });
+  }
+}
+
+async function typingOf(database, me, other) {
+  if (!other) return [];
+  const pair = pairKey(me, other.username);
+  const since = new Date(Date.now() - 2800);
+  const row = await database.typing.findOne(
+    { pair, user: other.username, at: { $gt: since } },
+    { projection: { _id: 1 } },
+  );
+  return row ? [other.username] : [];
 }
 
 function noteOf(row) {
@@ -329,9 +486,15 @@ async function chat(request, env) {
           row = await database.messages.findOne({ id });
         }
       }
-      return Response.json({ messages: row ? [noteOf(row)] : [], inbox: await inboxOf(database, me), full: false });
+      await markTyping(database, me, other, false);
+      return Response.json({
+        messages: row ? [noteOf(row)] : [],
+        inbox: await inboxOf(database, me),
+        full: false,
+        typing: await typingOf(database, me, other),
+      });
     }
-    if (action === "sync") {
+    if (action === "type" || action === "sync") {
       const wanted = String(body.value.username ?? "").trim();
       let other = null;
       if (wanted) {
@@ -346,19 +509,27 @@ async function chat(request, env) {
         }
       }
       const after = Number(body.value.after) || 0;
-      const hold = body.value.wait === true;
-      const full = Boolean(other) && !after;
+      const hold = action === "sync" && body.value.wait === true;
+      const full = action === "sync" && Boolean(other) && !after;
+      if (other && typeof body.value.typing === "boolean") {
+        await markTyping(database, me, other, body.value.typing === true);
+      }
       let rows = [];
+      let typing = await typingOf(database, me, other);
+      const started = typing.join("\n");
       const deadline = Date.now() + (hold ? 5000 : 0);
       const pair = other ? pairKey(me, other.username) : "";
       do {
-        rows = pair
-          ? await messagesAfter(database, pair, after)
-          : await incomingAfter(database, me, after);
-        if (rows.length || Date.now() >= deadline) break;
+        rows = action === "type"
+          ? []
+          : pair
+            ? await messagesAfter(database, pair, after)
+            : await incomingAfter(database, me, after);
+        typing = await typingOf(database, me, other);
+        if (rows.length || typing.join("\n") !== started || Date.now() >= deadline) break;
         await wait(320);
       } while (Date.now() < deadline);
-      if (other && body.value.read === true) {
+      if (action === "sync" && other && body.value.read === true) {
         const newest = rows.length ? rows[rows.length - 1].at : new Date();
         try {
           await database.reads.updateOne(
@@ -372,8 +543,9 @@ async function chat(request, env) {
       }
       return Response.json({
         messages: rows.map(noteOf),
-        inbox: await inboxOf(database, me),
+        inbox: action === "type" ? [] : await inboxOf(database, me),
         full,
+        typing,
       });
     }
     return Response.json({ error: "Unknown chat action." }, { status: 400 });
@@ -467,11 +639,32 @@ async function loadCircle(database, username) {
     database.requests.find({ to: username }, { collation: NAME, projection: { from: 1, _id: 0 } }).sort({ at: -1 }).limit(40).toArray(),
     database.requests.find({ from: username }, { collation: NAME, projection: { to: 1, _id: 0 } }).sort({ at: -1 }).limit(40).toArray(),
   ]);
-  return {
-    friends: friends.map((item) => item.friend).filter(Boolean),
-    incoming: incoming.map((item) => item.from).filter(Boolean),
-    outgoing: outgoing.map((item) => item.to).filter(Boolean),
-  };
+  const [friendCards, incomingCards, outgoingCards] = await Promise.all([
+    cardsFor(database, friends.map((item) => item.friend)),
+    cardsFor(database, incoming.map((item) => item.from)),
+    cardsFor(database, outgoing.map((item) => item.to)),
+  ]);
+  return { friends: friendCards, incoming: incomingCards, outgoing: outgoingCards };
+}
+
+async function cardsFor(database, names) {
+  const unique = [...new Set(names.filter(Boolean))];
+  if (!unique.length) return [];
+  const users = await database.users
+    .find(
+      { username: { $in: unique } },
+      { collation: NAME, projection: { username: 1, display: 1, photo: 1, _id: 0 } },
+    )
+    .toArray();
+  const by = new Map(users.map((user) => [user.username.toLowerCase(), user]));
+  return unique.map((name) => {
+    const user = by.get(String(name).toLowerCase());
+    return {
+      username: user?.username || name,
+      display: typeof user?.display === "string" ? user.display : "",
+      photo: typeof user?.photo === "string" ? user.photo : "",
+    };
+  });
 }
 
 async function befriend(database, a, b) {
@@ -520,7 +713,17 @@ async function openSession(database, user) {
     expiresAt,
   });
   await markSeen(database, user.username);
-  return { username: user.username, email: user.email, session };
+  return publicAccount(user, session);
+}
+
+function publicAccount(user, session = "") {
+  return {
+    username: user?.username || "",
+    email: user?.email || "",
+    display: typeof user?.display === "string" ? user.display : "",
+    photo: typeof user?.photo === "string" ? user.photo : "",
+    session,
+  };
 }
 
 async function userForRequest(request, database, body) {
@@ -575,6 +778,8 @@ async function accounts(env) {
         database.collection("reads").createIndex({ user: 1, peer: 1 }, { unique: true }),
         database.collection("calls").createIndex({ pair: 1 }, { unique: true }),
         database.collection("calls").createIndex({ between: 1, at: -1 }),
+        database.collection("typing").createIndex({ pair: 1, user: 1 }, { unique: true }),
+        database.collection("typing").createIndex({ at: 1 }, { expireAfterSeconds: 30 }),
       ]);
       globalThis.__mycordReady = true;
     }
@@ -586,6 +791,7 @@ async function accounts(env) {
       messages: database.collection("messages"),
       reads: database.collection("reads"),
       calls: database.collection("calls"),
+      typing: database.collection("typing"),
       close: () => client.close(),
     };
   } catch {

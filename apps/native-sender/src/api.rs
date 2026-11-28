@@ -254,6 +254,10 @@ pub struct AccountSession {
     pub username: String,
     pub email: String,
     pub session: String,
+    #[serde(default)]
+    pub display: String,
+    #[serde(default)]
+    pub photo: String,
 }
 
 /// Register, sign in, resume, or end an account. The password is sent once
@@ -265,6 +269,7 @@ pub fn account_blocking(body: &serde_json::Value) -> Result<AccountSession> {
         Some("session") => "session",
         Some("logout") => "logout",
         Some("here") => "here",
+        Some("profile") => "profile",
         _ => anyhow::bail!("unknown account action"),
     };
     let api_base_url = std::env::var("API_BASE_URL")
@@ -297,8 +302,44 @@ pub fn account_blocking(body: &serde_json::Value) -> Result<AccountSession> {
     serde_json::from_str(&text).context("account response parse failed")
 }
 
-/// Usernames of people who are signed in right now and match the start of `query`.
-pub fn people_blocking(session: &str, query: &str) -> Result<Vec<String>> {
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PersonCard {
+    pub username: String,
+    #[serde(default)]
+    pub display: String,
+    #[serde(default)]
+    pub photo: String,
+}
+
+fn person_cards<'de, D>(deserializer: D) -> Result<Vec<PersonCard>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let Some(items) = value.as_array() else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            if let Some(name) = item.as_str() {
+                let username = name.trim().to_string();
+                if username.is_empty() {
+                    return None;
+                }
+                return Some(PersonCard {
+                    username,
+                    display: String::new(),
+                    photo: String::new(),
+                });
+            }
+            serde_json::from_value(item.clone()).ok()
+        })
+        .collect())
+}
+
+/// People who are signed in right now and match a username or display name.
+pub fn people_blocking(session: &str, query: &str) -> Result<Vec<PersonCard>> {
     let api_base_url = std::env::var("API_BASE_URL")
         .unwrap_or_else(|_| "https://dcmax-token.soniavyukt.workers.dev".to_string());
     let url = format!("{}/people", api_base_url.trim_end_matches('/'));
@@ -327,7 +368,20 @@ pub fn people_blocking(session: &str, query: &str) -> Result<Vec<String>> {
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
+                .filter_map(|item| {
+                    if let Some(name) = item.as_str() {
+                        let username = name.trim().to_string();
+                        if username.is_empty() {
+                            return None;
+                        }
+                        return Some(PersonCard {
+                            username,
+                            display: String::new(),
+                            photo: String::new(),
+                        });
+                    }
+                    serde_json::from_value(item.clone()).ok()
+                })
                 .collect()
         })
         .unwrap_or_default())
@@ -335,9 +389,12 @@ pub fn people_blocking(session: &str, query: &str) -> Result<Vec<String>> {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Circle {
-    pub friends: Vec<String>,
-    pub incoming: Vec<String>,
-    pub outgoing: Vec<String>,
+    #[serde(deserialize_with = "person_cards")]
+    pub friends: Vec<PersonCard>,
+    #[serde(deserialize_with = "person_cards")]
+    pub incoming: Vec<PersonCard>,
+    #[serde(deserialize_with = "person_cards")]
+    pub outgoing: Vec<PersonCard>,
 }
 
 /// Friend list plus the requests waiting in either direction.
@@ -404,6 +461,7 @@ pub fn chat_blocking(
     after: i64,
     read: bool,
     wait: bool,
+    typing: bool,
 ) -> Result<ChatSync> {
     let api_base_url = std::env::var("API_BASE_URL")
         .unwrap_or_else(|_| "https://dcmax-token.soniavyukt.workers.dev".to_string());
@@ -421,6 +479,7 @@ pub fn chat_blocking(
             "after": after,
             "read": read,
             "wait": wait,
+            "typing": typing,
             "session": session,
         }))
         .send()

@@ -29,6 +29,15 @@ export function databaseName(uri) {
   return "mycord";
 }
 
+export function checkDisplay(value) {
+  const display = String(value ?? "").trim().replace(/\s+/g, " ");
+  if (!display) return "";
+  if (display.length > 32 || /[\u0000-\u001F]/.test(display)) {
+    return { error: "Display name needs 32 characters or fewer." };
+  }
+  return display;
+}
+
 export function checkRegister(body) {
   const email = String(body.email ?? "").trim().toLowerCase();
   const username = String(body.username ?? "").trim();
@@ -36,6 +45,8 @@ export function checkRegister(body) {
   const day = String(body.day ?? "").trim();
   const month = String(body.month ?? "").trim();
   const year = String(body.year ?? "").trim();
+  const display = checkDisplay(body.display);
+  if (display && typeof display !== "string") return display;
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
     return { error: "Enter a valid email." };
   }
@@ -53,7 +64,7 @@ export function checkRegister(body) {
   if (!Number.isInteger(yearNumber) || yearNumber < 1930 || yearNumber > 2012) {
     return { error: "Enter your date of birth." };
   }
-  return { email, username, password, dob: { day: String(dayNumber), month, year: String(yearNumber) } };
+  return { email, username, password, display, dob: { day: String(dayNumber), month, year: String(yearNumber) } };
 }
 
 export function checkLogin(body) {
