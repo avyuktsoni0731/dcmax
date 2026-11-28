@@ -389,6 +389,9 @@ pub struct ChatSync {
     pub messages: Vec<ChatNote>,
     pub inbox: Vec<ChatRow>,
     pub full: bool,
+    /// Usernames currently typing in the open thread. Empty until the chat service sends it.
+    #[serde(default)]
+    pub typing: Vec<String>,
 }
 
 /// Send one message, or wait briefly for new ones in a thread.

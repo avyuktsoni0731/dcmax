@@ -5,10 +5,12 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import ramenUrl from "./ramen.svg";
 import { faceColor, initials, loadDesk, saveDesk, type Desk, type Mail } from "./desk";
 import {
+  CameraIcon,
   ChatBubbleIcon,
   CheckIcon,
   ChevronIcon,
   CloseIcon,
+  ContrastIcon,
   ChevronRightIcon,
   FullscreenExitIcon,
   FullscreenIcon,
@@ -17,12 +19,15 @@ import {
   MicIcon,
   MicOffIcon,
   MonitorIcon,
+  LogoutIcon,
   PersonAddIcon,
+  PersonIcon,
   PersonSearchIcon,
   PhoneIcon,
   PhoneInTalkIcon,
   RamenIcon,
   RamenMark,
+  SaveIcon,
   SendIcon,
   SettingsIcon,
   ShareIcon,
@@ -59,7 +64,7 @@ type Ask = { name: string; direction: "in" | "out" };
 type Circle = { friends: string[]; incoming: string[]; outgoing: string[] };
 type ChatNote = { id: string; author: string; to: string; text: string; at: number };
 type ChatRow = { name: string; text: string; at: number; unread: number; from: string };
-type ChatSync = { messages: ChatNote[]; inbox: ChatRow[]; full: boolean };
+type ChatSync = { messages: ChatNote[]; inbox: ChatRow[]; full: boolean; typing?: string[] };
 type Line = { name: string; room: string };
 type LineBook = { lines: Line[] };
 
@@ -163,7 +168,14 @@ export function App() {
   const [showPassword, setShowPassword] = useState(false);
   const [authEmail, setAuthEmail] = useState("");
   const [authUser, setAuthUser] = useState("");
+  const [authDisplay, setAuthDisplay] = useState("");
   const [authPass, setAuthPass] = useState("");
+  const [displayName, setDisplayName] = useState(() => localStorage.getItem("mycord.display") || "");
+  const [portrait, setPortrait] = useState("");
+  const [settingsPane, setSettingsPane] = useState<"account" | "appearance">("account");
+  const [pictureOpen, setPictureOpen] = useState(false);
+  const [accountDraft, setAccountDraft] = useState({ display: "", username: "", password: "" });
+  const pictureInput = useRef<HTMLInputElement>(null);
   const [dobDay, setDobDay] = useState("");
   const [dobMonth, setDobMonth] = useState("");
   const [dobYear, setDobYear] = useState("");
@@ -177,10 +189,11 @@ export function App() {
       : []
   ));
   const [friendQuery, setFriendQuery] = useState("");
-  const [foundPeople, setFoundPeople] = useState<string[]>([]);
+  const [foundPeople, setFoundPeople] = useState<{ username: string; display?: string }[]>([]);
   const [friendNote, setFriendNote] = useState("");
   const [chatNote, setChatNote] = useState("");
   const [inbox, setInbox] = useState<ChatRow[]>([]);
+  const [typing, setTyping] = useState<string[]>([]);
   const [lines, setLines] = useState<Line[]>([]);
   const [looking, setLooking] = useState(false);
   const sharingRef = useRef(false);
@@ -283,6 +296,7 @@ export function App() {
     const now = Date.now();
     setTheme("dark");
     setName("Avyukt");
+    setDisplayName(preview === "handle" ? "" : "Avyukt Soni");
     setRoom("project-sync");
     setDesk({
       recents: [
@@ -316,11 +330,28 @@ export function App() {
       return;
     }
     setSession(true);
-    if (preview === "inbox" || preview === "add" || preview === "search" || preview === "pending") {
+    if (preview === "typing") {
+      setActive("souvlakee");
+      setTyping(["souvlakee"]);
+      return;
+    }
+    if (preview === "inbox" || preview === "add" || preview === "search" || preview === "pending" || preview === "settings" || preview === "appearance" || preview === "photo" || preview === "handle") {
       setActive("");
       if (preview === "add" || preview === "search") setFriendOpen(true);
-      if (preview === "search") setFriendQuery("asna");
+      if (preview === "search") {
+        setFriendQuery("@asnaxjk");
+        setFoundPeople([
+          { username: "asnaxjk", display: "Asna Fatimah" },
+          { username: "newperson" }
+        ]);
+      }
       if (preview === "pending") setPendingOpen(true);
+      if (preview === "settings" || preview === "appearance" || preview === "photo") {
+        setPrefsOpen(true);
+        setSettingsPane(preview === "appearance" ? "appearance" : "account");
+        setPictureOpen(preview === "photo");
+        setAccountDraft({ display: "Avyukt Soni", username: "Avyukt", password: "" });
+      }
       return;
     }
     if (preview !== "inbox") setActive("souvlakee");
@@ -897,6 +928,7 @@ export function App() {
       })
         .then((sync) => {
           if (cancel) return;
+          setTyping(Array.isArray(sync.typing) ? sync.typing : []);
           applyChat(sync, watch, mine);
           const previous = after;
           after = sync.messages.reduce((latest, mail) => Math.max(latest, mail.at), after);
@@ -916,7 +948,7 @@ export function App() {
     };
   }, [session, active]);
 
-  const transcriptMark = `${active ?? ""}:${phase}:${desk.threads.find((item) => item.name.toLowerCase() === (active ?? "").toLowerCase())?.notes.length ?? 0}`;
+  const transcriptMark = `${active ?? ""}:${phase}:${desk.threads.find((item) => item.name.toLowerCase() === (active ?? "").toLowerCase())?.notes.length ?? 0}:${typing.join(",")}`;
   useLayoutEffect(() => {
     const node = transcriptRef.current;
     if (!node || !stickTranscript.current) return;
@@ -924,6 +956,7 @@ export function App() {
   }, [transcriptMark]);
 
   useEffect(() => {
+    if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("preview") === "search") return;
     const typed = (friendOpen ? friendQuery : query).trim().replace(/^@/, "");
     if (typed.length < 2) {
       setFoundPeople([]);
@@ -939,7 +972,7 @@ export function App() {
       void invoke<string[]>("people", { body: { session: saved, query: typed } })
         .then((names) => {
           if (cancel) return;
-          setFoundPeople(Array.isArray(names) ? names : []);
+          setFoundPeople(Array.isArray(names) ? names.map((username) => ({ username })) : []);
           setFriendNote("");
           setLooking(false);
         })
@@ -1196,16 +1229,90 @@ export function App() {
     <Rail
       prefsOpen={prefsOpen}
       onHome={closeChat}
-      onPrefs={() => setPrefsOpen((open) => !open)}
-      onTheme={() => {
-        const next = theme === "dark" ? "light" : "dark";
-        setTheme(next);
-        persist({ dark: next === "dark" });
+      onPrefs={() => {
+        setAccountDraft({ display: displayName, username: name, password: "" });
+        setSettingsPane("account");
+        setPictureOpen(false);
+        setPrefsOpen((open) => !open);
       }}
-      onLogOut={logOut}
-      dark={theme === "dark"}
     />
   );
+
+  const settingsLayer = prefsOpen ? (
+    <div className="settings-scrim" onMouseDown={() => { setPictureOpen(false); setPrefsOpen(false); }}>
+      <div className="settings-modal" role="dialog" aria-label="Settings" onMouseDown={(event) => event.stopPropagation()}>
+        <aside>
+          <div className="settings-id">
+            <Avatar name={displayName || name || "You"} image={portrait} />
+            <NameLine display={displayName} username={name || "you"} />
+          </div>
+          <hr />
+          <button className={settingsPane === "account" ? "on" : ""} type="button" onClick={() => { setSettingsPane("account"); setPictureOpen(false); }}>
+            <PersonIcon size={18} /> Account
+          </button>
+          <button className={settingsPane === "appearance" ? "on" : ""} type="button" onClick={() => { setSettingsPane("appearance"); setPictureOpen(false); }}>
+            <ContrastIcon size={18} /> Appearance
+          </button>
+          <button className="logout" type="button" onClick={logOut}>
+            <LogoutIcon size={18} /> Log Out
+          </button>
+        </aside>
+        <section>
+          {settingsPane === "account" ? (
+            <>
+              <div className="picture-row">
+                <button className="avatar-edit" type="button" aria-label="Profile picture options" onClick={() => setPictureOpen((open) => !open)}>
+                  <Avatar name={displayName || name || "You"} image={portrait} />
+                  <CameraIcon size={14} />
+                </button>
+                <strong>Change Profile Picture</strong>
+                {pictureOpen ? (
+                  <div className="picture-menu" role="menu">
+                    <button type="button" onClick={() => pictureInput.current?.click()}>Change Profile Picture</button>
+                    <button className="remove" type="button" onClick={() => { setPortrait(""); setPictureOpen(false); }}>Remove Profile Picture</button>
+                  </div>
+                ) : null}
+                <input ref={pictureInput} type="file" accept="image/*" hidden onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (!file) return;
+                  const reader = new FileReader();
+                  reader.onload = () => { if (typeof reader.result === "string") setPortrait(reader.result); };
+                  reader.readAsDataURL(file);
+                  setPictureOpen(false);
+                }} />
+              </div>
+              <input aria-label="Display name" placeholder="Display name" value={accountDraft.display} spellCheck={false} onChange={(event) => setAccountDraft((current) => ({ ...current, display: event.target.value }))} />
+              <label>
+                <span>Change Username</span>
+                <input aria-label="Username" value={accountDraft.username ? `@${accountDraft.username.replace(/^@/, "")}` : ""} spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setAccountDraft((current) => ({ ...current, username: event.target.value.replace(/^@/, "") }))} />
+              </label>
+              <label>
+                <span>Change Password</span>
+                <input aria-label="Password" type="password" value={accountDraft.password} spellCheck={false} onChange={(event) => setAccountDraft((current) => ({ ...current, password: event.target.value }))} />
+              </label>
+            </>
+          ) : (
+            <>
+              <strong className="settings-heading">In-App Theme</strong>
+              <div className="theme-switch" role="group" aria-label="In-App Theme">
+                <button className={theme === "light" ? "on" : ""} type="button" onClick={() => { setTheme("light"); persist({ dark: false }); }}>Light</button>
+                <button className={theme === "dark" ? "on" : ""} type="button" onClick={() => { setTheme("dark"); persist({ dark: true }); }}>Dark</button>
+              </div>
+            </>
+          )}
+          <button className="settings-save" type="button" onClick={() => {
+            const next = accountDraft.display.trim();
+            setDisplayName(next);
+            if (next) localStorage.setItem("mycord.display", next);
+            else localStorage.removeItem("mycord.display");
+          }}>
+            <SaveIcon size={16} /> Save Changes
+          </button>
+        </section>
+      </div>
+    </div>
+  ) : null;
 
   if (phase === "call") {
     const others = people.filter((person) => !person.local);
@@ -1254,6 +1361,7 @@ export function App() {
     };
     return (
       <div className={`app mock${fullscreen ? " fullscreen" : ""}${fullscreen && chrome ? " chrome" : ""}`}>
+        {settingsLayer}
           <header className="topbar" data-tauri-drag-region>
             <span className="topbar-title"><PhoneInTalkIcon size={16} /> Call</span>
             {notice || status ? <span className={`call-live${status && /microphone|could not|did not/i.test(status) ? " warn" : ""}`}>{notice ?? status}</span> : null}
@@ -1552,7 +1660,15 @@ export function App() {
                 ? { action: "login", login: authEmail.trim(), password: authPass }
                 : { action: "register", email: authEmail.trim(), username: authUser.trim(), password: authPass, day: dobDay, month: dobMonth, year: dobYear };
               void invoke<{ username: string; session: string }>("account", { body })
-                .then((account) => rememberAccount(account))
+                .then((account) => {
+                  if (authMode === "register") {
+                    const chosenDisplay = authDisplay.trim();
+                    setDisplayName(chosenDisplay);
+                    if (chosenDisplay) localStorage.setItem("mycord.display", chosenDisplay);
+                    else localStorage.removeItem("mycord.display");
+                  }
+                  rememberAccount(account);
+                })
                 .catch((err: unknown) => setAuthNote(accountError(err)))
                 .finally(() => setAuthBusy(false));
             }}
@@ -1566,12 +1682,20 @@ export function App() {
               </span>
             </label>
             {authMode === "register" ? (
-              <label>
-                <span>Username <i>*</i></span>
-                <span className="auth-field">
-                  <input value={authUser} autoComplete="nickname" spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setAuthUser(event.target.value)} />
-                </span>
-              </label>
+              <>
+                <label>
+                  <span>Display Name</span>
+                  <span className="auth-field">
+                    <input value={authDisplay} autoComplete="name" spellCheck={false} autoCorrect="off" autoCapitalize="words" onChange={(event) => setAuthDisplay(event.target.value)} />
+                  </span>
+                </label>
+                <label>
+                  <span>Username <i>*</i></span>
+                  <span className="auth-field">
+                    <input value={authUser} autoComplete="username" spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setAuthUser(event.target.value)} />
+                  </span>
+                </label>
+              </>
             ) : null}
             <label>
               <span>Password <i>*</i></span>
@@ -1654,12 +1778,13 @@ export function App() {
   const thread = selected ? desk.threads.find((item) => item.name.toLowerCase() === selected.name.toLowerCase()) : null;
   const already = new Set(added.map((friend) => friend.name.toLowerCase()));
   const waiting = new Set(asks.map((ask) => ask.name.toLowerCase()));
-  const suggestions = foundPeople.filter((person) => !already.has(person.toLowerCase()) && !waiting.has(person.toLowerCase()));
+  const suggestions = foundPeople.filter((person) => !already.has(person.username.toLowerCase()) && !waiting.has(person.username.toLowerCase()));
   const received = asks.filter((ask) => ask.direction === "in");
   const sent = asks.filter((ask) => ask.direction === "out");
 
   return (
     <div className="app mock">
+      {settingsLayer}
           <header className="topbar" data-tauri-drag-region>
             <span className="topbar-title"><ChatBubbleIcon size={16} /> Chat</span>
           </header>
@@ -1701,16 +1826,16 @@ export function App() {
                           </button>
                         ))}
                         {friendOpen ? null : suggestions.map((hit) => (
-                          <button className="thread-row" type="button" key={hit} onClick={() => sendFriendRequest(hit)}>
-                            <Avatar name={hit} />
-                            <span className="thread-copy"><strong>{hit}</strong></span>
+                          <button className="thread-row" type="button" key={hit.username} onClick={() => sendFriendRequest(hit.username)}>
+                            <Avatar name={hit.display || hit.username} />
+                            <span className="thread-copy"><NameLine display={hit.display} username={hit.username} /></span>
                             <PersonAddIcon size={18} />
                           </button>
                         ))}
                       </div>
                       <div className="you dm-you">
-                        <Avatar name={name || "You"} />
-                        <strong>{name || "Your name"}</strong>
+                        <Avatar name={displayName || name || "You"} image={portrait} />
+                        <NameLine display={displayName} username={name || "you"} />
                       </div>
                     </section>
                     <section className="thread-pane">
@@ -1750,6 +1875,12 @@ export function App() {
                                 })}
                               </div>
                             ))}
+                            {typing.some((person) => person.toLowerCase() === selected.name.toLowerCase()) ? (
+                              <article className="bubble typing" aria-label={`${selected.name} is typing`}>
+                                <Avatar name={selected.name} small />
+                                <div className="typing-dots"><i /><i /><i /></div>
+                              </article>
+                            ) : null}
                           </div>
                           <div className="composer">
                             {chatNote ? <p className="hint">{chatNote}</p> : null}
@@ -1810,13 +1941,10 @@ export function App() {
                                 <input placeholder="Search for a friend" value={friendQuery} spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setFriendQuery(event.target.value)} />
                               </label>
                               {suggestions.map((hit) => (
-                                <div className="friend-hit" key={hit}>
-                                  <Avatar name={hit} />
-                                  <span>
-                                    <strong>{hit}</strong>
-                                    <small>{handleOf(hit)}</small>
-                                  </span>
-                                  <button type="button" aria-label={`Add ${hit}`} onClick={() => sendFriendRequest(hit)}><PersonAddIcon size={18} /></button>
+                                <div className="friend-hit" key={hit.username}>
+                                  <Avatar name={hit.display || hit.username} />
+                                  <NameLine display={hit.display} username={hit.username} />
+                                  <button type="button" aria-label={`Add ${hit.username}`} onClick={() => sendFriendRequest(hit.username)}><PersonAddIcon size={18} /></button>
                                 </div>
                               ))}
                               {friendNote ? <p className="pop-note">{friendNote}</p> : null}
@@ -1838,7 +1966,7 @@ export function App() {
       );
 }
 
-function Rail({ prefsOpen, onHome, onPrefs, onTheme, onLogOut, dark }: { prefsOpen: boolean; onHome: () => void; onPrefs: () => void; onTheme: () => void; onLogOut: () => void; dark: boolean }) {
+function Rail({ prefsOpen, onHome, onPrefs }: { prefsOpen: boolean; onHome: () => void; onPrefs: () => void }) {
   return (
     <aside className="sidebar">
       <button className="brand-mark" type="button" aria-label="Home" onClick={onHome}>
@@ -1853,12 +1981,6 @@ function Rail({ prefsOpen, onHome, onPrefs, onTheme, onLogOut, dark }: { prefsOp
       <button className={`nav-btn plain rail-end${prefsOpen ? " active" : ""}`} type="button" aria-label="Settings" onClick={onPrefs}>
         <SettingsIcon size={20} />
       </button>
-      {prefsOpen ? (
-        <div className="mock-menu rail-pop" role="dialog" aria-label="Settings">
-          <button type="button" onClick={onTheme}>{dark ? "Light theme" : "Dark theme"}</button>
-          <button type="button" onClick={onLogOut}>Log out</button>
-        </div>
-      ) : null}
     </aside>
   );
 }
@@ -1890,6 +2012,18 @@ function Rail({ prefsOpen, onHome, onPrefs, onTheme, onLogOut, dark }: { prefsOp
   return `@${name.toLowerCase().replace(/[^a-z0-9]+/g, "")}`;
 }
 
+function NameLine({ display, username }: { display?: string; username: string }) {
+  const handle = handleOf(username);
+  const title = display?.trim() ?? "";
+  if (!title) return <span className="name-line bare"><small>{handle}</small></span>;
+  return (
+    <span className="name-line">
+      <strong>{title}</strong>
+      <small>{handle}</small>
+    </span>
+  );
+}
+
       function clock(at: number) {
   return new Date(at).toLocaleTimeString([], {hour: "numeric", minute: "2-digit" }).replace(" AM", " am").replace(" PM", " pm");
 }
@@ -1911,10 +2045,10 @@ function Rail({ prefsOpen, onHome, onPrefs, onTheme, onLogOut, dark }: { prefsOp
       return groups;
 }
 
-      function Avatar({name, online = false, large = false, small = false}: {name: string; online?: boolean; large?: boolean; small?: boolean }) {
+      function Avatar({name, online = false, large = false, small = false, image = ""}: {name: string; online?: boolean; large?: boolean; small?: boolean; image?: string }) {
   return (
-      <span className={`avatar${large ? " lg" : ""}${small ? " sm" : ""}`} style={{ background: faceColor(name) }}>
-        {initials(name)}
+      <span className={`avatar${large ? " lg" : ""}${small ? " sm" : ""}${image ? " photo" : ""}`} style={image ? undefined : { background: faceColor(name) }}>
+        {image ? <img src={image} alt="" /> : initials(name)}
         {online ? <i className="presence on" /> : null}
       </span>
       );
