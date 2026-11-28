@@ -7,11 +7,9 @@ import {
   checkLogin,
   checkRegister,
   databaseName,
-  hashPassword,
   hashSecret,
-  newSalt,
   newSecret,
-  passwordMatches,
+  sameSecret,
 } from "./auth.js";
 
 const encoder = new TextEncoder();
@@ -71,14 +69,13 @@ async function register(request, env) {
   const database = await accounts(env);
   if (database.error) return database.error;
   try {
-  const salt = newSalt();
-  const passwordHash = await hashPassword(account.password, salt);
   try {
     const created = {
       email: account.email,
       username: account.username,
-      passwordSalt: hex(salt),
-      passwordHash,
+      passwordSalt: account.passwordSalt,
+      passwordHash: account.passwordHash,
+      passwordIterations: account.passwordIterations,
       dob: account.dob,
       createdAt: new Date(),
     };
@@ -109,13 +106,16 @@ async function login(request, env) {
   const database = await accounts(env);
   if (database.error) return database.error;
   try {
-  const user = account.email
+    const user = account.email
     ? await database.users.findOne({ email: account.login })
-    : await database.users.findOne({ username: account.login }, { collation: { locale: "en", strength: 2 } });
-  const salt = user?.passwordSalt || "00".repeat(16);
-  const expected = user?.passwordHash || "";
-  const matches = await passwordMatches(account.password, salt, expected);
-  if (!user || !matches) {
+    : await database.users.findOne({ username: account.login }, { collation: NAME, projection: { username: 1, email: 1, display: 1, photo: 1, passwordSalt: 1, passwordHash: 1, passwordIterations: 1 } });
+  if (account.prepare) {
+    const digest = await hashSecret(`yatai-login:${account.login}`);
+    const salt = typeof user?.passwordSalt === "string" && /^[0-9a-f]{32}$/.test(user.passwordSalt) ? user.passwordSalt : digest.slice(0, 32);
+    const iterations = Number(user?.passwordIterations) > 0 ? Number(user.passwordIterations) : 100000;
+    return Response.json({ salt, iterations });
+  }
+  if (!user || !sameSecret(account.proof, user.passwordHash || "")) {
     return Response.json({ error: "Email, username, or password is wrong." }, { status: 401 });
   }
   const opened = await openSession(database, user);
@@ -173,8 +173,10 @@ async function profile(request, env) {
     if (!/^[A-Za-z0-9_-]{2,32}$/.test(nextName)) {
       return Response.json({ error: "Username needs 2 to 32 letters, numbers, or underscores." }, { status: 400 });
     }
-    const password = String(body.value.password ?? "");
-    if (password && (password.length < 8 || password.length > 200)) {
+    const passwordHash = String(body.value.passwordHash ?? "");
+    const passwordSalt = String(body.value.passwordSalt ?? "");
+    const passwordIterations = Number(body.value.passwordIterations) || 0;
+    if ((passwordHash || passwordSalt) && (!/^[0-9a-f]{64}$/.test(passwordHash) || !/^[0-9a-f]{32}$/.test(passwordSalt) || passwordIterations !== 100000)) {
       return Response.json({ error: "Password needs at least 8 characters." }, { status: 400 });
     }
     const photo = body.value.photo;
@@ -203,10 +205,10 @@ async function profile(request, env) {
     const unset = {};
     if (display) set.display = display;
     else unset.display = "";
-    if (password) {
-      const salt = newSalt();
-      set.passwordSalt = hex(salt);
-      set.passwordHash = await hashPassword(password, salt);
+    if (passwordHash) {
+      set.passwordSalt = passwordSalt;
+      set.passwordHash = passwordHash;
+      set.passwordIterations = passwordIterations;
     }
     if (photoIncluded && typeof photo === "string") {
       if (photo) set.photo = photo;

@@ -53,9 +53,14 @@ export function checkRegister(body) {
   if (!/^[A-Za-z0-9_-]{2,32}$/.test(username)) {
     return { error: "Username needs 2 to 32 letters, numbers, or underscores." };
   }
-  if (password.length < 8 || password.length > 200) {
+  const passwordHash = String(body.passwordHash ?? "").trim();
+  const passwordSalt = String(body.passwordSalt ?? "").trim();
+  const passwordIterations = Number(body.passwordIterations);
+  const passwordReady = /^[0-9a-f]{64}$/.test(passwordHash) && /^[0-9a-f]{32}$/.test(passwordSalt) && passwordIterations === 100000;
+  if (!passwordReady && (password.length < 8 || password.length > 200)) {
     return { error: "Password needs at least 8 characters." };
   }
+  if (!passwordReady) return { error: "Password needs at least 8 characters." };
   const dayNumber = Number(day);
   const yearNumber = Number(year);
   if (!MONTHS.includes(month) || !Number.isInteger(dayNumber) || dayNumber < 1 || dayNumber > 31) {
@@ -64,14 +69,22 @@ export function checkRegister(body) {
   if (!Number.isInteger(yearNumber) || yearNumber < 1930 || yearNumber > 2012) {
     return { error: "Enter your date of birth." };
   }
-  return { email, username, password, display, dob: { day: String(dayNumber), month, year: String(yearNumber) } };
+  return {
+    email,
+    username,
+    passwordHash,
+    passwordSalt,
+    passwordIterations,
+    display,
+    dob: { day: String(dayNumber), month, year: String(yearNumber) },
+  };
 }
 
 export function checkLogin(body) {
   const login = String(body.login ?? "").trim();
-  const password = String(body.password ?? "");
-  if (!login || !password) return { error: "Enter your email or username, and your password." };
-  if (password.length > 200) return { error: "Email, username, or password is wrong." };
+  const proof = String(body.proof ?? "").trim();
+  const prepare = body.prepare === true;
+  if (!login) return { error: "Enter your email or username, and your password." };
   const email = login.includes("@");
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(login.toLowerCase())) {
     return { error: "Email, username, or password is wrong." };
@@ -79,7 +92,14 @@ export function checkLogin(body) {
   if (!email && !/^[A-Za-z0-9_-]{2,32}$/.test(login)) {
     return { error: "Email, username, or password is wrong." };
   }
-  return { login: email ? login.toLowerCase() : login, email, password };
+  const normalized = email ? login.toLowerCase() : login;
+  if (prepare) return { login: normalized, email, prepare: true };
+  if (!/^[0-9a-f]{64}$/.test(proof)) return { error: "Email, username, or password is wrong." };
+  return { login: normalized, email, proof };
+}
+
+export function sameSecret(left, right) {
+  return same(String(left ?? ""), String(right ?? ""));
 }
 
 export async function hashPassword(password, salt) {

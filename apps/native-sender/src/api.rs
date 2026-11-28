@@ -260,10 +260,13 @@ pub struct AccountSession {
     pub photo: String,
 }
 
-/// Register, sign in, resume, or end an account. The password is sent once
-/// over HTTPS and is not kept here.
+const PASSWORD_ITERATIONS: u32 = 100_000;
+
+/// Register, sign in, resume, or end an account. The password is turned into
+/// a proof on this machine. The account service only compares that proof.
 pub fn account_blocking(body: &serde_json::Value) -> Result<AccountSession> {
-    let endpoint = match body.get("action").and_then(|value| value.as_str()) {
+    let payload = seal_password(body)?;
+    let endpoint = match payload.get("action").and_then(|value| value.as_str()) {
         Some("register") => "register",
         Some("login") => "login",
         Some("session") => "session",
@@ -272,16 +275,70 @@ pub fn account_blocking(body: &serde_json::Value) -> Result<AccountSession> {
         Some("profile") => "profile",
         _ => anyhow::bail!("unknown account action"),
     };
+    let session = payload.get("session").and_then(|value| value.as_str());
+    let value = account_exchange(endpoint, &payload, session)?;
+    serde_json::from_value(value).context("account response parse failed")
+}
+
+fn seal_password(body: &serde_json::Value) -> Result<serde_json::Value> {
+    let action = body.get("action").and_then(|value| value.as_str()).unwrap_or("");
+    let mut payload = body.clone();
+    let password = payload
+        .get("password")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string();
+    if let Some(map) = payload.as_object_mut() {
+        map.remove("password");
+    }
+    if action == "login" {
+        if password.is_empty() || password.len() > 200 {
+            anyhow::bail!("Enter your email or username, and your password.");
+        }
+        let login = payload.get("login").and_then(|value| value.as_str()).unwrap_or("");
+        let prepared = account_exchange(
+            "login",
+            &serde_json::json!({ "login": login, "prepare": true }),
+            None,
+        )?;
+        let salt = prepared.get("salt").and_then(|value| value.as_str()).unwrap_or("");
+        let iterations = prepared
+            .get("iterations")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(u64::from(PASSWORD_ITERATIONS)) as u32;
+        let proof = password_proof(&password, salt, iterations)?;
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("proof".to_string(), serde_json::Value::String(proof));
+        }
+    } else if (action == "register" || action == "profile") && !password.is_empty() {
+        if password.len() < 8 || password.len() > 200 {
+            anyhow::bail!("Password needs at least 8 characters.");
+        }
+        let salt = random_salt()?;
+        let proof = password_proof(&password, &hex_encode(&salt), PASSWORD_ITERATIONS)?;
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("passwordHash".to_string(), serde_json::Value::String(proof));
+            map.insert("passwordSalt".to_string(), serde_json::Value::String(hex_encode(&salt)));
+            map.insert("passwordIterations".to_string(), serde_json::json!(PASSWORD_ITERATIONS));
+        }
+    }
+    Ok(payload)
+}
+
+fn account_exchange(
+    endpoint: &str,
+    payload: &serde_json::Value,
+    session: Option<&str>,
+) -> Result<serde_json::Value> {
     let api_base_url = std::env::var("API_BASE_URL")
         .unwrap_or_else(|_| "https://dcmax-token.soniavyukt.workers.dev".to_string());
     let url = format!("{}/{}", api_base_url.trim_end_matches('/'), endpoint);
-    let session = body.get("session").and_then(|value| value.as_str());
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .context("account client")?;
     let response = authed_blocking(client.post(url), session)
-        .json(body)
+        .json(payload)
         .send()
         .context("Could not reach the account service.")?;
     let status = response.status();
@@ -289,17 +346,62 @@ pub fn account_blocking(body: &serde_json::Value) -> Result<AccountSession> {
     if !status.is_success() {
         let message = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
-            .and_then(|value| {
-                value
-                    .get("error")
-                    .and_then(|item| item.as_str())
-                    .map(str::to_string)
-            })
+            .and_then(|value| value.get("error").and_then(|item| item.as_str()).map(str::to_string))
             .filter(|item| !item.trim().is_empty())
-            .unwrap_or_else(|| "The account service did not accept that.".to_string());
+            .unwrap_or_else(|| {
+                if text.contains("1102") || text.to_lowercase().contains("resource limits") {
+                    "The account service ran out of time. Try again.".to_string()
+                } else {
+                    "The account service did not accept that.".to_string()
+                }
+            });
         anyhow::bail!(message);
     }
     serde_json::from_str(&text).context("account response parse failed")
+}
+
+fn password_proof(password: &str, salt_hex: &str, iterations: u32) -> Result<String> {
+    let salt = decode_hex(salt_hex).context("The account service did not accept that.")?;
+    let count = std::num::NonZeroU32::new(iterations.max(1)).context("password iterations")?;
+    let mut out = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        count,
+        &salt,
+        password.as_bytes(),
+        &mut out,
+    );
+    Ok(hex_encode(&out))
+}
+
+fn random_salt() -> Result<[u8; 16]> {
+    use ring::rand::SecureRandom;
+    let mut salt = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut salt)
+        .map_err(|_| anyhow::anyhow!("The password could not be saved."))?;
+    Ok(salt)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push(HEX[(byte >> 4) as usize] as char);
+        text.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    text
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>> {
+    if text.len() % 2 != 0 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid salt");
+    }
+    Ok(text
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap_or(""), 16).unwrap_or(0))
+        .collect())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
