@@ -1,9 +1,12 @@
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::mpsc;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 struct Rect {
     x: f64,
@@ -23,6 +26,8 @@ struct DesktopState {
 // True only while the picture window is on screen. The present loop stays off
 // the main thread until a call actually shows a picture.
 static STAGE_LIVE: AtomicBool = AtomicBool::new(false);
+static LIVE_GEN: AtomicU64 = AtomicU64::new(0);
+static LIVE_TX: Mutex<Option<mpsc::UnboundedSender<String>>> = Mutex::new(None);
 
 #[derive(Deserialize)]
 struct JoinBody {
@@ -420,6 +425,160 @@ async fn chat(body: ChatBody) -> Result<native_sender::ChatSync, String> {
     })
     .await
     .map_err(|err| err.to_string())?
+}
+
+#[derive(Deserialize)]
+struct LiveBody {
+    #[serde(default)]
+    session: String,
+    #[serde(default)]
+    on: bool,
+}
+
+#[derive(Deserialize)]
+struct LiveTypeBody {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    on: bool,
+}
+
+/// Keep one live connection open for this account. Messages and typing
+/// arrive on it instead of waiting for the next sync.
+#[tauri::command]
+fn live(app: AppHandle, body: LiveBody) -> Result<(), String> {
+    let gen = LIVE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Ok(mut slot) = LIVE_TX.lock() {
+        *slot = None;
+    }
+    let session = body.session.trim().to_string();
+    if !body.on || session.is_empty() {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn(async move {
+        let mut pause = 1u64;
+        while LIVE_GEN.load(Ordering::Relaxed) == gen {
+            match hold_live(&app, &session, gen).await {
+                Ok(true) => break,
+                Ok(false) => pause = 1,
+                Err(()) => {
+                    if LIVE_GEN.load(Ordering::Relaxed) != gen {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(pause)).await;
+                    pause = (pause * 2).min(10);
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn live_type(body: LiveTypeBody) -> Result<(), String> {
+    let username = body.username.trim();
+    if username.is_empty() {
+        return Ok(());
+    }
+    let text = serde_json::json!({ "type": "typing", "to": username, "on": body.on }).to_string();
+    send_live(text);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct LiveNoteBody {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    at: i64,
+}
+
+/// Hand a saved message to the open socket so the other person sees it immediately.
+#[tauri::command]
+fn live_note(body: LiveNoteBody) -> Result<(), String> {
+    let username = body.username.trim();
+    let id = body.id.trim();
+    let text = body.text.trim();
+    if username.is_empty() || id.is_empty() || text.is_empty() {
+        return Ok(());
+    }
+    send_live(
+        serde_json::json!({
+            "type": "message",
+            "to": username,
+            "message": { "id": id, "text": text, "at": body.at, "to": username }
+        })
+        .to_string(),
+    );
+    Ok(())
+}
+
+fn send_live(text: String) {
+    if let Ok(slot) = LIVE_TX.lock() {
+        if let Some(tx) = slot.as_ref() {
+            let _ = tx.send(text);
+        }
+    }
+}
+
+async fn hold_live(app: &AppHandle, session: &str, gen: u64) -> Result<bool, ()> {
+    let url = format!(
+        "wss://dcmax-token.soniavyukt.workers.dev/live?session={}",
+        session
+    );
+    let (socket, _) = connect_async(url).await.map_err(|_| ())?;
+    let (mut write, mut read) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    if LIVE_GEN.load(Ordering::Relaxed) != gen {
+        return Ok(true);
+    }
+    if let Ok(mut slot) = LIVE_TX.lock() {
+        *slot = Some(tx);
+    }
+    let mut tick = tokio::time::interval(Duration::from_secs(25));
+    tick.tick().await;
+    loop {
+        if LIVE_GEN.load(Ordering::Relaxed) != gen {
+            return Ok(true);
+        }
+        tokio::select! {
+            incoming = read.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.as_str()) {
+                            let _ = app.emit("chat-live", value);
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if write.send(Message::Pong(payload)).await.is_err() {
+                            return Err(());
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(()),
+                    _ => {}
+                }
+            }
+            outgoing = rx.recv() => {
+                match outgoing {
+                    Some(text) => {
+                        if write.send(Message::Text(text.into())).await.is_err() {
+                            return Err(());
+                        }
+                    }
+                    None => return Err(()),
+                }
+            }
+            _ = tick.tick() => {
+                if write.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    return Err(());
+                }
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -880,6 +1039,9 @@ pub fn run() {
             people,
             circle,
             chat,
+            live,
+            live_type,
+            live_note,
             line,
             stage_rect,
             screens,

@@ -210,8 +210,13 @@ export function App() {
   const stickTranscript = useRef(true);
   const dialPeer = useRef<string | null>(null);
   const draftRef = useRef("");
+  const activeRef = useRef<string | null>(null);
+  const liveTypingAt = useRef(new Map<string, number>());
+  const liveSent = useRef({ who: "", on: false });
+  const onLiveRef = useRef<(frame: { type?: string; message?: ChatNote; username?: string; on?: boolean }) => void>(() => {});
   const phaseRef = useRef(phase);
   const closeChatRef = useRef<() => void>(() => {});
+  activeRef.current = active;
   phaseRef.current = phase;
   const shareRef = useRef<() => Promise<void>>(async () => { });
   const panelRef = useRef<HTMLDivElement>(null);
@@ -940,7 +945,7 @@ export function App() {
       })
         .then((sync) => {
           if (cancel) return;
-          setTyping(Array.isArray(sync.typing) ? sync.typing : []);
+          setTyping(shownTyping(Array.isArray(sync.typing) ? sync.typing : []));
           applyChat(sync, watch, mine);
           const previous = after;
           after = sync.messages.reduce((latest, mail) => Math.max(latest, mail.at), after);
@@ -967,11 +972,12 @@ export function App() {
     const ping = (on: boolean) => {
       const saved = localStorage.getItem("mycord.session");
       if (!saved || saved === "1") return;
+      void invoke("live_type", { body: { username: active, on } }).catch(() => { });
       void invoke<ChatSync>("chat", {
         body: { session: saved, action: "type", username: active, text: "", id: "", after: 0, read: false, wait: false, typing: on }
       })
         .then((sync) => {
-          if (!cancel && Array.isArray(sync.typing)) setTyping(sync.typing);
+          if (!cancel && Array.isArray(sync.typing)) setTyping(shownTyping(sync.typing));
         })
         .catch(() => { });
     };
@@ -989,6 +995,47 @@ export function App() {
       ping(false);
     };
   }, [session, active]);
+
+  useEffect(() => {
+    if (!session || !active) {
+      liveSent.current = { who: "", on: false };
+      return;
+    }
+    if (import.meta.env.DEV && new URLSearchParams(window.location.search).has("preview")) return;
+    const on = draft.trim().length > 0;
+    if (liveSent.current.who === active && liveSent.current.on === on) return;
+    liveSent.current = { who: active, on };
+    void invoke("live_type", { body: { username: active, on } }).catch(() => { });
+  }, [draft, active, session]);
+
+  useEffect(() => {
+    if (import.meta.env.DEV && new URLSearchParams(window.location.search).has("preview")) return;
+    const saved = localStorage.getItem("mycord.session");
+    if (!session || !saved || saved === "1") {
+      liveTypingAt.current.clear();
+      void invoke("live", { body: { session: "", on: false } }).catch(() => { });
+      return;
+    }
+    void invoke("live", { body: { session: saved, on: true } }).catch(() => { });
+    return () => {
+      void invoke("live", { body: { session: "", on: false } }).catch(() => { });
+    };
+  }, [session]);
+
+  useEffect(() => {
+    let gone = false;
+    let drop = () => { };
+    void listen<{ type?: string; message?: ChatNote; username?: string; on?: boolean }>("chat-live", (event) => {
+      onLiveRef.current(event.payload);
+    }).then((stop) => {
+      if (gone) stop();
+      else drop = stop;
+    });
+    return () => {
+      gone = true;
+      drop();
+    };
+  }, []);
 
   const transcriptMark = `${active ?? ""}:${phase}:${desk.threads.find((item) => item.name.toLowerCase() === (active ?? "").toLowerCase())?.notes.length ?? 0}:${typing.join(",")}`;
   useLayoutEffect(() => {
@@ -1156,6 +1203,10 @@ export function App() {
   }
   closeChatRef.current = closeChat;
   draftRef.current = draft;
+  onLiveRef.current = (frame) => {
+    if (frame.type === "message" && frame.message?.id) takeLive(frame.message);
+    if (frame.type === "typing" && frame.username) takeTyping(frame.username, frame.on === true);
+  };
 
   function focusThread(who: string) {
     setActive(who);
@@ -1208,6 +1259,49 @@ export function App() {
     return threads.map((item, at) => (at === index ? next : item));
   }
 
+  function shownTyping(server: string[]) {
+    const now = Date.now();
+    const names = new Map<string, string>();
+    for (const person of server) names.set(person.toLowerCase(), person);
+    for (const [person, at] of liveTypingAt.current) {
+      if (now - at > 3000) liveTypingAt.current.delete(person);
+      else if (!names.has(person)) names.set(person, person);
+    }
+    return [...names.values()];
+  }
+
+  function takeTyping(username: string, on: boolean) {
+    const key = username.toLowerCase();
+    if (on) liveTypingAt.current.set(key, Date.now());
+    else liveTypingAt.current.delete(key);
+    setTyping((current) => shownTyping(on ? [...current, username] : current.filter((person) => person.toLowerCase() !== key)));
+  }
+
+  function takeLive(mail: ChatNote) {
+    const mine = (localStorage.getItem("mycord.user") || name).trim();
+    const mineKey = mine.toLowerCase();
+    const peer = mail.author.toLowerCase() === mineKey ? mail.to : mail.author;
+    const peerKey = peer.toLowerCase();
+    let added = false;
+    commit((current) => {
+      const thread = current.threads.find((item) => item.name.toLowerCase() === peerKey);
+      added = !thread?.notes.some((item) => item.id === mail.id);
+      return {
+        ...current,
+        threads: placeThread(current.threads, peer, [{ id: mail.id, author: mail.author, text: mail.text, at: mail.at }], false, mine),
+      };
+    });
+    if (!added) return;
+    const fromMe = mail.author.toLowerCase() === mineKey;
+    const open = (activeRef.current || "").toLowerCase() === peerKey;
+    setInbox((current) => {
+      const previous = current.find((row) => row.name.toLowerCase() === peerKey);
+      const rest = current.filter((row) => row.name.toLowerCase() !== peerKey);
+      const unread = open || fromMe ? 0 : (previous?.unread ?? 0) + 1;
+      return [{ name: peer, text: mail.text, at: mail.at, unread, from: mail.author }, ...rest];
+    });
+  }
+
   function sendNote(who: string, roomName: string) {
     const text = draft.trim();
     if (!text || text.length > 2000) return;
@@ -1235,7 +1329,9 @@ export function App() {
     })
       .then((sync) => {
         applyChat(sync, who, mine);
-        if (Array.isArray(sync.typing)) setTyping(sync.typing);
+        if (Array.isArray(sync.typing)) setTyping(shownTyping(sync.typing));
+        const savedNote = sync.messages.find((mail) => mail.id === id);
+        void invoke("live_note", { body: { username: who, id, text, at: savedNote?.at || mail.at } }).catch(() => { });
       })
       .catch((err: unknown) => {
         commit((current) => ({

@@ -14,10 +14,13 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow = "1"
+futures-util = "0.3"
 native-sender = { path = "../../native-sender" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 
 [patch.crates-io]
 webrtc-sys = { path = "../../native-sender/vendor/webrtc-sys" }

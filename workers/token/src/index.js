@@ -16,7 +16,7 @@ const encoder = new TextEncoder();
 const SESSION_DAYS = 30;
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
       return cors(new Response(null, { status: 204 }));
     }
@@ -52,10 +52,13 @@ export default {
       return cors(await circle(request, env));
     }
     if (request.method === "POST" && url.pathname === "/chat") {
-      return cors(await chat(request, env));
+      return cors(await chat(request, env, ctx));
     }
     if (request.method === "POST" && url.pathname === "/call") {
       return cors(await call(request, env));
+    }
+    if (url.pathname === "/live" && request.headers.get("Upgrade") === "websocket") {
+      return liveSocket(request, env);
     }
     return cors(new Response("not found", { status: 404 }));
   },
@@ -449,7 +452,7 @@ async function incomingAfter(database, me, after) {
   return database.messages.find({ to: me, at: { $gt: new Date(after) } }).sort({ at: 1 }).limit(40).toArray();
 }
 
-async function chat(request, env) {
+async function chat(request, env, ctx) {
   const database = await accounts(env);
   if (database.error) return database.error;
   try {
@@ -489,12 +492,18 @@ async function chat(request, env) {
         }
       }
       await markTyping(database, me, other, false);
-      return Response.json({
-        messages: row ? [noteOf(row)] : [],
+      const note = row ? noteOf(row) : null;
+      const response = Response.json({
+        messages: note ? [note] : [],
         inbox: await inboxOf(database, me),
         full: false,
         typing: await typingOf(database, me, other),
       });
+      if (note && ctx) {
+        ctx.waitUntil(pushLive(env, other.username, { type: "message", message: note }));
+        ctx.waitUntil(pushLive(env, other.username, { type: "typing", username: me, on: false }));
+      }
+      return response;
     }
     if (action === "type" || action === "sync") {
       const wanted = String(body.value.username ?? "").trim();
@@ -931,4 +940,91 @@ function cors(response) {
   headers.set("access-control-allow-headers", "content-type, authorization");
   headers.set("access-control-allow-methods", "GET,POST,OPTIONS");
   return new Response(response.body, { status: response.status, headers });
+}
+
+async function liveSocket(request, env) {
+  if (!env.CHAT) return new Response("Live chat is unavailable.", { status: 503 });
+  const database = await accounts(env);
+  if (database.error) return database.error;
+  try {
+    const session = new URL(request.url).searchParams.get("session") || "";
+    const user = await userForRequest(request, database, { value: { session } });
+    if (!user) return new Response("Sign in again.", { status: 401 });
+    const id = env.CHAT.idFromName(user.username.toLowerCase());
+    const headers = new Headers(request.headers);
+    headers.set("x-yatai-user", user.username);
+    return env.CHAT.get(id).fetch(new Request(request, { headers }));
+  } finally {
+    await release(database);
+  }
+}
+
+async function pushLive(env, username, payload) {
+  if (!env.CHAT || !username) return;
+  try {
+    const id = env.CHAT.idFromName(String(username).toLowerCase());
+    await env.CHAT.get(id).fetch("https://chat/push", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // The saved message is still there for the next sync.
+  }
+}
+
+export class ChatSocket {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.headers.get("Upgrade") === "websocket") {
+      const pair = new WebSocketPair();
+      const client = pair[0];
+      const server = pair[1];
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ username: request.headers.get("x-yatai-user") || "" });
+      server.send(JSON.stringify({ type: "ready" }));
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (url.pathname === "/push") {
+      const text = await request.text();
+      for (const socket of this.ctx.getWebSockets()) {
+        try { socket.send(text); } catch { /* a closed socket drops this push */ }
+      }
+      return new Response("ok");
+    }
+    return new Response("not found", { status: 404 });
+  }
+
+  async webSocketMessage(ws, message) {
+    const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+    let data;
+    try { data = JSON.parse(text); } catch { return; }
+    const me = ws.deserializeAttachment()?.username || "";
+    const to = String(data?.to || "").trim();
+    if (!me || !/^[A-Za-z0-9_-]{2,32}$/.test(to) || to.toLowerCase() === me.toLowerCase()) return;
+    let payload = null;
+    if (data?.type === "typing") {
+      payload = { type: "typing", username: me, on: data.on === true };
+    } else if (data?.type === "message") {
+      const text = String(data.message?.text || "").trim();
+      const id = String(data.message?.id || "");
+      const at = Number(data.message?.at) || Date.now();
+      if (!text || text.length > 2000 || !/^[A-Za-z0-9_-]{8,64}$/.test(id)) return;
+      payload = { type: "message", message: { id, author: me, to, text, at } };
+    }
+    if (!payload) return;
+    const id = this.env.CHAT.idFromName(to.toLowerCase());
+    await this.env.CHAT.get(id).fetch("https://chat/push", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  webSocketClose() {}
+
+  webSocketError() {}
 }
