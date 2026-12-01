@@ -2123,7 +2123,7 @@ export function App() {
                                 </div>
                               ))}
                               {friendNote ? <p className="pop-note">{friendNote}</p> : null}
-                              {friendQuery.trim().replace(/^@/, "").length >= 2 && !looking && suggestions.length === 0 && !friendNote ? <p className="pop-note">No one online matches that.</p> : null}
+                              {friendQuery.trim().replace(/^@/, "").length >= 2 && !looking && suggestions.length === 0 && !friendNote ? <p className="pop-note">No one matches that.</p> : null}
                             </div>
                           ) : null}
                           <div className="chat-empty">

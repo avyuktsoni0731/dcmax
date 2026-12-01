@@ -292,7 +292,6 @@ async function people(request, env) {
   const query = String(body.value.query ?? "").trim().replace(/^@/, "").slice(0, 32);
   if (query.length < 2) return Response.json({ people: [] });
   const pattern = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const since = new Date(Date.now() - 3 * 60_000);
   const found = await database.users
     .find(
       {
@@ -300,10 +299,11 @@ async function people(request, env) {
           { username: { $regex: pattern, $options: "i" } },
           { display: { $regex: pattern, $options: "i" } },
         ],
-        lastSeen: { $gt: since },
       },
-      { projection: { username: 1, display: 1, photo: 1, _id: 0 }, limit: 8 },
+      { projection: { username: 1, display: 1, photo: 1, _id: 0 } },
     )
+    .sort({ username: 1 })
+    .limit(8)
     .toArray();
   const people = found
     .filter((item) => item.username && item.username.toLowerCase() !== user.username.toLowerCase())

@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const WORKER: &str = "https://dcmax-token.soniavyukt.workers.dev";
+const WORKER: &str = "https://yatai-api.avyuktsoni.com";
 /// One keyframe request while the picture pipe is behind. A request on every
 /// skipped frame turned the stall into a run of the largest packets.
 const KEY_REQUEST_GAP: Duration = Duration::from_millis(800);

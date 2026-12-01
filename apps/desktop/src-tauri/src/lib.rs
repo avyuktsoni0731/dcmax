@@ -527,7 +527,7 @@ fn send_live(text: String) {
 
 async fn hold_live(app: &AppHandle, session: &str, gen: u64) -> Result<bool, ()> {
     let url = format!(
-        "wss://dcmax-token.soniavyukt.workers.dev/live?session={}",
+        "wss://yatai-api.avyuktsoni.com/live?session={}",
         session
     );
     let (socket, _) = connect_async(url).await.map_err(|_| ())?;

@@ -331,7 +331,7 @@ fn account_exchange(
     session: Option<&str>,
 ) -> Result<serde_json::Value> {
     let api_base_url = std::env::var("API_BASE_URL")
-        .unwrap_or_else(|_| "https://dcmax-token.soniavyukt.workers.dev".to_string());
+        .unwrap_or_else(|_| "https://yatai-api.avyuktsoni.com".to_string());
     let url = format!("{}/{}", api_base_url.trim_end_matches('/'), endpoint);
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -443,7 +443,7 @@ where
 /// People who are signed in right now and match a username or display name.
 pub fn people_blocking(session: &str, query: &str) -> Result<Vec<PersonCard>> {
     let api_base_url = std::env::var("API_BASE_URL")
-        .unwrap_or_else(|_| "https://dcmax-token.soniavyukt.workers.dev".to_string());
+        .unwrap_or_else(|_| "https://yatai-api.avyuktsoni.com".to_string());
     let url = format!("{}/people", api_base_url.trim_end_matches('/'));
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -502,7 +502,7 @@ pub struct Circle {
 /// Friend list plus the requests waiting in either direction.
 pub fn circle_blocking(session: &str, action: &str, username: &str) -> Result<Circle> {
     let api_base_url = std::env::var("API_BASE_URL")
-        .unwrap_or_else(|_| "https://dcmax-token.soniavyukt.workers.dev".to_string());
+        .unwrap_or_else(|_| "https://yatai-api.avyuktsoni.com".to_string());
     let url = format!("{}/circle", api_base_url.trim_end_matches('/'));
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -566,7 +566,7 @@ pub fn chat_blocking(
     typing: bool,
 ) -> Result<ChatSync> {
     let api_base_url = std::env::var("API_BASE_URL")
-        .unwrap_or_else(|_| "https://dcmax-token.soniavyukt.workers.dev".to_string());
+        .unwrap_or_else(|_| "https://yatai-api.avyuktsoni.com".to_string());
     let url = format!("{}/chat", api_base_url.trim_end_matches('/'));
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -613,7 +613,7 @@ pub struct LineBook {
 /// Who is already in a call with this account, so the other person can join.
 pub fn line_blocking(session: &str, action: &str, username: &str, at: i64) -> Result<LineBook> {
     let api_base_url = std::env::var("API_BASE_URL")
-        .unwrap_or_else(|_| "https://dcmax-token.soniavyukt.workers.dev".to_string());
+        .unwrap_or_else(|_| "https://yatai-api.avyuktsoni.com".to_string());
     let url = format!("{}/call", api_base_url.trim_end_matches('/'));
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
